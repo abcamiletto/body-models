@@ -9,11 +9,14 @@ from nanomanifold import SO3
 
 from body_models._common import deformation, kinematics, ops, skinning
 from body_models._runtime import ArrayRuntime
+from body_models.skel._pose import JOINT_DOFS
 
 Array = Any  # Generic array type (numpy, torch, jax)
 
 # SKEL uses SMPL-compatible pose blend shapes - this maps SKEL joints to SMPL joints
 SMPL_JOINT_MAP = [0, 2, 5, 8, 8, 11, 1, 4, 7, 7, 10, 3, 6, 15, 14, 17, 19, 0, 21, 13, 16, 18, 0, 20]
+_DOF_OWNER_JOINTS = tuple(joint for joint, dofs in enumerate(JOINT_DOFS) for _ in range(dofs))
+_DOF_VALID_SLOTS = tuple(joint * 3 + slot for joint, dofs in enumerate(JOINT_DOFS) for slot in range(dofs))
 
 # Constants
 NUM_JOINTS = 24
@@ -141,6 +144,146 @@ def prepare_skeleton(
     return skeleton[..., output_indices, :, :]
 
 
+def prepare_twists(
+    runtime: ArrayRuntime,
+    all_axes: Float[Array, "47 3"],
+    rotation_indices: Int[Array, "24 3"],
+    apose_R: Float[Array, "24 3 3"],
+    apose_t: Float[Array, "24 3"],
+    per_joint_rot: Float[Array, "24 3 3"],
+    child: Int[Array, "24"],
+    fixed_orientation_joints: Int[Array, "6"],
+    scapula_r_axes: Float[Array, "3 3"],
+    scapula_l_axes: Float[Array, "3 3"],
+    spine_axes: Float[Array, "3 3"],
+    tree: kinematics.KinematicTree,
+    pose: Float[Array, "*batch 46"],
+    *,
+    local_joint_offsets: Float[Array, "*batch 24 3"],
+    rest_joints: Float[Array, "*batch 24 3"],
+    global_rotation: Float[Array, "*batch 3"] | None = None,
+    global_translation: Float[Array, "*batch 3"] | None = None,
+    joint_indices: Sequence[int] | None = None,
+) -> Float[Array, "*batch 46 L 6"]:
+    """Compute world-frame spatial twists for SKEL's 46 anatomical pose DOFs."""
+    if pose.ndim < 1 or pose.shape[-1] != NUM_POSE_PARAMS:
+        raise ValueError(f"pose must have shape [..., {NUM_POSE_PARAMS}]")
+    xp = runtime.xp
+    local, q_rot, r1, r2 = _compute_local_kinematics(
+        xp=xp,
+        pose=pose,
+        J=rest_joints,
+        J_rel=local_joint_offsets,
+        all_axes=all_axes,
+        rotation_indices=rotation_indices,
+        apose_R=apose_R,
+        apose_t=apose_t,
+        per_joint_rot=per_joint_rot,
+        child=child,
+        fixed_orientation_joints=fixed_orientation_joints,
+        scapula_r_axes=scapula_r_axes,
+        scapula_l_axes=scapula_l_axes,
+        spine_axes=spine_axes,
+    )
+    skeleton = runtime._compose_kinematic_tree(local, tree)
+    skeleton = skinning.transform_skeleton(
+        skeleton,
+        global_rotation,
+        global_translation,
+        "axis_angle",
+        xp=xp,
+    )
+    world_batch = skeleton.shape[:-3]
+
+    if global_rotation is None:
+        root_parent_rot = ops.eye_as(skeleton[..., :3, :3], batch_dims=(*world_batch, 1), xp=xp)
+    else:
+        global_rotmat = SO3.convert(global_rotation, src="axis_angle", dst="rotmat", xp=xp)
+        root_parent_rot = xp.broadcast_to(global_rotmat, (*world_batch, 3, 3))[..., None, :, :]
+    parent_indices = runtime.asarray(tree.parents[1:], like=skeleton, dtype=xp.int32)
+    parent_rotations = xp.concat([root_parent_rot, skeleton[..., parent_indices, :3, :3]], axis=-3)
+
+    a0 = all_axes[rotation_indices[:, 0]]
+    a1 = all_axes[rotation_indices[:, 1]]
+    a2 = all_axes[rotation_indices[:, 2]]
+    w_local_0 = xp.squeeze(q_rot @ (r2 @ (r1 @ a0[..., None])), axis=-1)
+    w_local_1 = xp.squeeze(q_rot @ (r2 @ a1[..., None]), axis=-1)
+    w_local_2 = xp.squeeze(q_rot @ a2[..., None], axis=-1)
+    w_local = xp.stack([w_local_0, w_local_1, w_local_2], axis=-2)
+    w_local = xp.broadcast_to(w_local, (*world_batch, NUM_JOINTS, 3, 3))
+    w_world = xp.einsum("...jkl,...jml->...jmk", parent_rotations, w_local)
+
+    valid_slots = runtime.asarray(_DOF_VALID_SLOTS, like=w_world, dtype=xp.int32)
+    omega = w_world.reshape(*world_batch, NUM_JOINTS * 3, 3)[..., valid_slots, :]
+
+    owner_indices = runtime.asarray(_DOF_OWNER_JOINTS, like=skeleton, dtype=xp.int32)
+    dof_origins = skeleton[..., :3, 3][..., owner_indices, :]
+    linear = xp.linalg.cross(dof_origins, omega)
+
+    # Add local origin velocity contributions from pose-dependent scapula and spine offsets.
+    pose_b = xp.broadcast_to(pose, (*world_batch, NUM_POSE_PARAMS))
+    joints_b = xp.broadcast_to(rest_joints, (*world_batch, NUM_JOINTS, 3))
+    thorax_w = xp.linalg.vector_norm(joints_b[..., 19, :] - joints_b[..., 14, :], axis=-1)
+    thorax_h = xp.linalg.vector_norm(joints_b[..., 12, :] - joints_b[..., 11, :], axis=-1)
+
+    d_scap_r_abd, d_scap_r_elev = _scapula_offset_derivatives(
+        xp, pose_b[..., 26], pose_b[..., 27], thorax_w, thorax_h, is_left=False
+    )
+    d_scap_l_abd, d_scap_l_elev = _scapula_offset_derivatives(
+        xp, pose_b[..., 36], pose_b[..., 37], thorax_w, thorax_h, is_left=True
+    )
+    d_spine_11_y, d_spine_11_p = _spine_offset_derivatives(
+        xp, pose_b[..., 17], pose_b[..., 18], xp.abs(joints_b[..., 11, 1] - joints_b[..., 0, 1])
+    )
+    d_spine_12_y, d_spine_12_p = _spine_offset_derivatives(
+        xp, pose_b[..., 20], pose_b[..., 21], xp.abs(joints_b[..., 12, 1] - joints_b[..., 11, 1])
+    )
+    d_spine_13_y, d_spine_13_p = _spine_offset_derivatives(
+        xp, pose_b[..., 23], pose_b[..., 24], xp.abs(joints_b[..., 13, 1] - joints_b[..., 12, 1])
+    )
+
+    extra_dofs = [17, 18, 20, 21, 23, 24, 26, 27, 36, 37]
+    extra_joints = [11, 11, 12, 12, 13, 13, 14, 14, 19, 19]
+    extra_dt_local = xp.stack(
+        [
+            d_spine_11_y,
+            d_spine_11_p,
+            d_spine_12_y,
+            d_spine_12_p,
+            d_spine_13_y,
+            d_spine_13_p,
+            d_scap_r_abd,
+            d_scap_r_elev,
+            d_scap_l_abd,
+            d_scap_l_elev,
+        ],
+        axis=-2,
+    )
+    extra_joint_idx = runtime.asarray(extra_joints, like=parent_rotations, dtype=xp.int32)
+    extra_dt_world = xp.squeeze(
+        parent_rotations[..., extra_joint_idx, :, :] @ extra_dt_local[..., None],
+        axis=-1,
+    )
+    extra_dof_idx = runtime.asarray(extra_dofs, like=linear, dtype=xp.int32)
+    linear = ops.at_set(
+        linear,
+        (..., extra_dof_idx, slice(None)),
+        linear[..., extra_dof_idx, :] + extra_dt_world,
+        copy=True,
+        xp=xp,
+    )
+
+    dof_twists = xp.concat([linear, omega], axis=-1)
+    ancestry = kinematics.ancestry_array(
+        runtime,
+        tree,
+        like=dof_twists,
+        link_indices=joint_indices,
+        pose_indices=_DOF_OWNER_JOINTS,
+    )
+    return xp.einsum("ld,...dk->...dlk", ancestry, dof_twists)
+
+
 def prepare_identity(
     v_template: Float[Array, "V 3"],
     shapedirs: Float[Array, "V 3 B"],
@@ -206,6 +349,47 @@ def _compute_local_transforms(
     spine_axes: Float[Array, "3 3"],
 ) -> Float[Array, "B 24 4 4"]:
     """Compute local joint transforms from pose parameters."""
+    local, _, _, _ = _compute_local_kinematics(
+        xp=xp,
+        pose=pose,
+        J=J,
+        J_rel=J_rel,
+        all_axes=all_axes,
+        rotation_indices=rotation_indices,
+        apose_R=apose_R,
+        apose_t=apose_t,
+        per_joint_rot=per_joint_rot,
+        child=child,
+        fixed_orientation_joints=fixed_orientation_joints,
+        scapula_r_axes=scapula_r_axes,
+        scapula_l_axes=scapula_l_axes,
+        spine_axes=spine_axes,
+    )
+    return local
+
+
+def _compute_local_kinematics(
+    xp,
+    pose: Float[Array, "B 46"],
+    J: Float[Array, "B 24 3"],
+    J_rel: Float[Array, "B 24 3"],
+    all_axes: Float[Array, "47 3"],
+    rotation_indices: Int[Array, "24 3"],
+    apose_R: Float[Array, "24 3 3"],
+    apose_t: Float[Array, "24 3"],
+    per_joint_rot: Float[Array, "24 3 3"],
+    child: Int[Array, "24"],
+    fixed_orientation_joints: Int[Array, "6"],
+    scapula_r_axes: Float[Array, "3 3"],
+    scapula_l_axes: Float[Array, "3 3"],
+    spine_axes: Float[Array, "3 3"],
+) -> tuple[
+    Float[Array, "B 24 4 4"],
+    Float[Array, "B 24 3 3"],
+    Float[Array, "B 24 3 3"],
+    Float[Array, "B 24 3 3"],
+]:
+    """Compute local joint transforms and intermediate rotation factors."""
     batch_shape = pose.shape[:-1]
 
     # Bone orientation correction
@@ -232,10 +416,9 @@ def _compute_local_transforms(
     R2 = all_R[..., rotation_indices[:, 2], :, :]
     Rp = R2 @ (R1 @ R0)
 
-    # Compose rotations: R = Rk @ Ra.T @ Rp @ Ra @ Rk.T
-    Ra_T = Ra.mT
-    Rk_T = Rk.mT
-    R = Rk @ (Ra_T @ (Rp @ (Ra @ Rk_T)))
+    # Compose rotations: R = Q @ Rp @ Q.T where Q = Rk @ Ra.T
+    Q = Rk @ Ra.mT
+    R = Q @ Rp @ Q.mT
 
     # Translation with anatomical adjustments
     t_base = J_rel[..., None]  # [B, 24, 3, 1]
@@ -265,7 +448,7 @@ def _compute_local_transforms(
 
     t = t_base + offsets_tensor
 
-    return _homog_matrix(xp, R, t)
+    return _homog_matrix(xp, R, t), Q, R1, R2
 
 
 def _compute_bone_orientation(
@@ -391,6 +574,76 @@ def _spine_offset(
 
     dx = xp.stack([-x1 + x1_0, y1 - y1_0 + y2 - y2_0, -x2 + x2_0], axis=-1)
     return dx
+
+
+def _scapula_offset_derivatives(
+    xp,
+    abd: Float[Array, "*batch"],
+    elev: Float[Array, "*batch"],
+    thorax_w: Float[Array, "*batch"],
+    thorax_h: Float[Array, "*batch"],
+    is_left: bool,
+) -> tuple[Float[Array, "*batch 3"], Float[Array, "*batch 3"]]:
+    """Derivatives of ``_scapula_offset`` with respect to ``(abd, elev)``."""
+    quarter_pi = xp.asarray(math.pi / 4, dtype=elev.dtype)
+    flip_sign = -1.0 if is_left else 1.0
+    sign = 1.0 if is_left else -1.0
+    a = flip_sign * abd
+    e = flip_sign * elev
+    tilt = e - quarter_pi
+    zeros = xp.zeros_like(a)
+
+    d_abd = flip_sign * xp.stack(
+        [
+            -sign * (thorax_w / 4) * xp.cos(tilt) * xp.sin(a),
+            zeros,
+            (thorax_w / 4) * xp.cos(a),
+        ],
+        axis=-1,
+    )
+    d_elev = flip_sign * xp.stack(
+        [
+            -sign * (thorax_w / 4) * xp.sin(tilt) * xp.cos(a),
+            -(thorax_h / 2) * xp.cos(tilt),
+            zeros,
+        ],
+        axis=-1,
+    )
+    return d_abd, d_elev
+
+
+def _spine_offset_derivatives(
+    xp,
+    yaw: Float[Array, "*batch"],
+    pitch: Float[Array, "*batch"],
+    height: Float[Array, "*batch"],
+) -> tuple[Float[Array, "*batch 3"], Float[Array, "*batch 3"]]:
+    """Derivatives of ``_spine_offset`` with respect to ``(yaw, pitch)``."""
+
+    def d_arc(theta):
+        theta_sq = theta * theta
+        small = theta_sq < 1e-2
+        safe = xp.where(small, xp.ones_like(theta), theta)
+        safe_sq = safe * safe
+
+        dx_small = 0.5 + theta_sq * (
+            -1.0 / 8.0 + theta_sq * (1.0 / 144.0 + theta_sq * (-1.0 / 5760.0 + theta_sq / 403200.0))
+        )
+        dy_small = theta * (
+            -1.0 / 3.0
+            + theta_sq * (1.0 / 30.0 + theta_sq * (-1.0 / 840.0 + theta_sq * (1.0 / 45360.0 - theta_sq / 3991680.0)))
+        )
+
+        half_sin = xp.sin(0.5 * safe)
+        dx_large = (safe * xp.sin(safe) - 2.0 * half_sin * half_sin) / safe_sq
+        dy_large = (safe * xp.cos(safe) - xp.sin(safe)) / safe_sq
+
+        return height * xp.where(small, dx_small, dx_large), height * xp.where(small, dy_small, dy_large)
+
+    dx1, dy1 = d_arc(yaw)
+    dx2, dy2 = d_arc(pitch)
+    zeros = xp.zeros_like(dx1)
+    return xp.stack([-dx1, dy1, zeros], axis=-1), xp.stack([zeros, dy2, -dx2], axis=-1)
 
 
 def _homog_matrix(

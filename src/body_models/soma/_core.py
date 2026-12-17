@@ -310,6 +310,71 @@ def prepare_skeleton(
     return skeleton[..., output_indices, :, :]
 
 
+def prepare_twists(
+    runtime: ArrayRuntime,
+    data: SomaAssets,
+    pose: Float[Array, "*batch J N"] | Float[Array, "*batch J 3 3"],
+    rotation_type: RotationType,
+    *,
+    local_joint_translations: Float[Array, "*batch Jf 3"],
+    global_rotation: Float[Array, "*batch N"] | Float[Array, "*batch 3 3"] | None = None,
+    global_translation: Float[Array, "*batch 3"] | None = None,
+    joint_indices: Sequence[int] | None = None,
+) -> Float[Array, "*batch J_pose 3 L 6"]:
+    """Compute world-frame spatial twists for SOMA public joints."""
+    xp = runtime.xp
+    control_rig = data.control_rig
+    control_indices = runtime.asarray(
+        control_rig.procedural.control_joint_indices_full,
+        like=local_joint_translations,
+        dtype=xp.int32,
+    )
+    pose_rot_control = SO3.convert(pose, src=rotation_type, dst="rotmat", xp=xp)
+    control_local_rotations = _orient_pose_rot_full(
+        xp,
+        pose_rot_control,
+        control_rig.t_pose_world,
+        control_rig.kinematics.orientation_parent_indices,
+    )
+    control_local_translations = local_joint_translations[..., control_indices, :]
+    batch_shape = xp.broadcast_shapes(control_local_rotations.shape[:-3], control_local_translations.shape[:-2])
+    control_local_rotations = xp.broadcast_to(
+        control_local_rotations,
+        (*batch_shape, *control_local_rotations.shape[-3:]),
+    )
+    control_local_translations = xp.broadcast_to(
+        control_local_translations,
+        (*batch_shape, *control_local_translations.shape[-2:]),
+    )
+    control_world = _pose_skeleton(
+        runtime,
+        control_local_translations,
+        control_rig.kinematics.kinematic_tree,
+        control_local_rotations,
+    )
+    skeleton = skinning.transform_skeleton(
+        control_world[..., 1:, :, :],
+        global_rotation,
+        global_translation,
+        rotation_type,
+        xp=xp,
+    )
+    public_parents = tuple(parent - 1 for parent in control_rig.kinematics.kinematic_tree.parents[1:])
+    public_tree = kinematics.cached_kinematic_tree(public_parents)
+    parent_indices = runtime.asarray(public_parents[1:], like=skeleton, dtype=xp.int32)
+    orient_parent = control_rig.t_pose_world[control_rig.kinematics.orientation_parent_indices[2:], :3, :3]
+    parent_rotations = skeleton[..., parent_indices, :3, :3] @ orient_parent.mT
+    return kinematics.rotational_twists_from_skeleton(
+        runtime,
+        public_tree,
+        skeleton,
+        parent_rotations,
+        pose,
+        rotation_type,
+        joint_indices=joint_indices,
+    )
+
+
 def _prepare_skeleton_state(
     runtime: ArrayRuntime,
     data: SomaAssets,

@@ -144,6 +144,31 @@ class SMPLX(LinearBlendshapeModel):
         skeleton = self._posed_joints(pose_matrices, identity, selection)
         return self._transform_skeleton(skeleton, global_rotation, global_translation)
 
+    def forward_twists(
+        self,
+        body_pose: Float[Array, "*batch 21 N"] | Float[Array, "*batch 21 3 3"],
+        head_pose: Float[Array, "*batch 3 N"] | Float[Array, "*batch 3 3 3"],
+        hand_pose: Float[Array, "*batch 30 N"] | Float[Array, "*batch 30 3 3"],
+        *,
+        pelvis_rotation: Float[Array, "*batch N"] | Float[Array, "*batch 3 3"] | None = None,
+        shape: Float[Array, "*batch S"] | None = None,
+        expression: Float[Array, "*batch 10"] | None = None,
+        identity: LinearSkeletonIdentity | None = None,
+        global_rotation: Float[Array, "*batch N"] | Float[Array, "*batch 3 3"] | None = None,
+        global_translation: Float[Array, "*batch 3"] | None = None,
+        joint_indices: Sequence[int] | None = None,
+    ) -> Float[Array, "*batch 54 3 J 6"]:
+        """Compute link spatial twists per unit rate of each posed joint's axis-angle components."""
+        identity = self._identity_from(identity, self._prepare_skeleton_identity, shape=shape, expression=expression)
+        blocks = [
+            PoseBlock(body_pose, self.rotation_type),
+            PoseBlock(head_pose, self.rotation_type),
+            PoseBlock(hand_pose, self.rotation_type, axis_angle_mean=self._assets.hand_mean),
+        ]
+        return self._forward_twists(
+            blocks, pelvis_rotation, identity, global_rotation, global_translation, joint_indices
+        )
+
     def forward_points(
         self,
         body_pose: Float[Array, "*batch 21 N"] | Float[Array, "*batch 21 3 3"],

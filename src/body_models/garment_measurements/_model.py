@@ -187,6 +187,41 @@ class GarmentMeasurements(SkinnedModel):
             xp=xp,
         )
 
+    def forward_twists(
+        self,
+        body_pose: Float[Array, "*batch 25 N"] | Float[Array, "*batch 25 3 3"],
+        head_pose: Float[Array, "*batch 3 N"] | Float[Array, "*batch 3 3 3"],
+        hand_pose: Float[Array, "*batch 30 N"] | Float[Array, "*batch 30 3 3"],
+        *,
+        pelvis_rotation: Float[Array, "*batch N"] | Float[Array, "*batch 3 3"] | None = None,
+        shape: Float[Array, "*batch C"] | None = None,
+        identity: GarmentMeasurementsIdentity | None = None,
+        global_rotation: Float[Array, "*batch N"] | Float[Array, "*batch 3 3"] | None = None,
+        global_translation: Float[Array, "*batch 3"] | None = None,
+        joint_indices: Sequence[int] | None = None,
+    ) -> Float[Array, "*batch 58 3 J 6"]:
+        """Compute link spatial twists per unit rate of each posed joint's axis-angle components."""
+        xp = self._runtime.xp
+        identity = self._identity_from(identity, self.prepare_identity, shape=shape)
+        packed_pose = pose_utils.pack_pose(
+            xp,
+            self._resolve_pelvis_rotation(body_pose, pelvis_rotation),
+            body_pose,
+            head_pose,
+            hand_pose,
+        )
+        return core.prepare_twists(
+            self._runtime,
+            self._assets.bind_quats,
+            self._assets.kinematic_tree,
+            packed_pose,
+            self.rotation_type,
+            local_bind_translations=identity["local_bind_translations"],
+            global_rotation=global_rotation,
+            global_translation=global_translation,
+            joint_indices=joint_indices,
+        )
+
     def forward_points(
         self,
         body_pose: Float[Array, "*batch 25 N"] | Float[Array, "*batch 25 3 3"],

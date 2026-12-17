@@ -173,6 +173,10 @@ class MHR(SkinnedModel):
             xp=xp,
         )
 
+    def forward_twists(self, *args, **kwargs) -> Float[Array, "..."]:
+        """MHR includes non-rigid joint scale DOFs and does not support SE(3) spatial twists."""
+        raise NotImplementedError("MHR includes non-rigid joint scale DOFs and does not support rigid spatial twists")
+
     def forward_points(
         self,
         body_pose: Float[Array, "*batch 94"],

@@ -207,6 +207,40 @@ class ANNY(SkinnedModel):
             xp=xp,
         )
 
+    def forward_twists(
+        self,
+        body_pose: Float[Array, "*batch 64 N"] | Float[Array, "*batch 64 3 3"],
+        head_pose: Float[Array, "*batch 60 N"] | Float[Array, "*batch 60 3 3"],
+        hand_pose: Float[Array, "*batch 38 N"] | Float[Array, "*batch 38 3 3"],
+        *,
+        shape: Float[Array, "*batch 6"] | None = None,
+        identity: AnnyIdentity | None = None,
+        global_rotation: Float[Array, "*batch N"] | Float[Array, "*batch 3 3"] | None = None,
+        global_translation: Float[Array, "*batch 3"] | None = None,
+        joint_indices: Sequence[int] | None = None,
+    ) -> Float[Array, "*batch J_pose 3 J 6"]:
+        """Compute link spatial twists per unit rate of each posed joint's axis-angle components."""
+        xp = self._runtime.xp
+        skeleton_identity = self._identity_from(identity, self._prepare_skeleton_identity, shape=shape)
+        batch_shape = tuple(body_pose.shape[: -(self._num_rot_dims + 1)])
+        root_rotation = SO3.identity_as(
+            body_pose,
+            batch_dims=batch_shape,
+            rep=self.rotation_type,
+            xp=xp,
+        )
+        packed_pose = pose_utils.pack_pose(xp, root_rotation, body_pose, head_pose, hand_pose)
+        return core.prepare_twists(
+            self._runtime,
+            self._assets.kinematic_tree,
+            packed_pose,
+            self.rotation_type,
+            rest_skeleton_transforms=skeleton_identity["rest_skeleton_transforms"],
+            global_rotation=global_rotation,
+            global_translation=global_translation,
+            joint_indices=joint_indices,
+        )
+
     def forward_points(
         self,
         body_pose: Float[Array, "*batch 64 N"] | Float[Array, "*batch 64 3 3"],

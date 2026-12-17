@@ -6,7 +6,7 @@ from typing import Any, TypedDict
 from jaxtyping import Float
 from nanomanifold import SO3
 
-from body_models._common import deformation, kinematics, ops
+from body_models._common import deformation, kinematics, ops, skinning
 from body_models._rotations import RotationType, rotation_ndim
 from body_models._runtime import ArrayRuntime
 from body_models.anny._io import PHENOTYPE_VARIATIONS
@@ -111,6 +111,51 @@ def prepare_skeleton(
         return skeleton
     output_indices = runtime.asarray(selection.output_indices, like=skeleton, dtype=xp.int32)
     return skeleton[..., output_indices, :, :]
+
+
+def prepare_twists(
+    runtime: ArrayRuntime,
+    tree: kinematics.KinematicTree,
+    pose: Float[Array, "*batch J N"] | Float[Array, "*batch J 3 3"],
+    rotation_type: RotationType,
+    *,
+    rest_skeleton_transforms: Float[Array, "*batch J 4 4"],
+    global_rotation: Float[Array, "*batch N"] | Float[Array, "*batch 3 3"] | None = None,
+    global_translation: Float[Array, "*batch 3"] | None = None,
+    joint_indices: Sequence[int] | None = None,
+) -> Float[Array, "*batch J_pose 3 L 6"]:
+    """Compute world-frame spatial twists for ANNY."""
+    xp = runtime.xp
+    pose_rotmats = SO3.convert(pose, src=rotation_type, dst="rotmat", xp=xp)
+    pose_transforms = kinematics.affine_transforms(pose_rotmats, xp=xp)
+    skeleton, _ = _forward_core(
+        runtime=runtime,
+        tree=tree,
+        rest_skeleton_transforms=rest_skeleton_transforms,
+        pose_transforms=pose_transforms,
+    )
+    skeleton = skinning.transform_skeleton(
+        skeleton,
+        global_rotation,
+        global_translation,
+        rotation_type,
+        xp=xp,
+    )
+    world_batch = skeleton.shape[:-3]
+    pose_rotmats_art = xp.broadcast_to(
+        pose_rotmats[..., 1:, :, :],
+        (*world_batch, pose_rotmats.shape[-3] - 1, 3, 3),
+    )
+    parent_rotations = skeleton[..., 1:, :3, :3] @ pose_rotmats_art.mT
+    return kinematics.rotational_twists_from_skeleton(
+        runtime,
+        tree,
+        skeleton,
+        parent_rotations,
+        pose,
+        rotation_type,
+        joint_indices=joint_indices,
+    )
 
 
 def _forward_core(

@@ -214,6 +214,119 @@ class LinearBlendshapeModel(SkinnedModel):
             xp=self._runtime.xp,
         )
 
+    def _forward_twists(
+        self,
+        blocks: Sequence[PoseBlock],
+        root_rotation: Float[Array, "..."] | None,
+        identity: deformation.LinearSkeletonIdentity,
+        global_rotation: Float[Array, "*batch N"] | Float[Array, "*batch 3 3"] | None,
+        global_translation: Float[Array, "*batch 3"] | None,
+        joint_indices: Sequence[int] | None,
+    ) -> Float[Array, "*batch J_pose 3 L 6"]:
+        """Compute world-frame spatial twists for all non-root posed joints."""
+        xp = self._runtime.xp
+        runtime = self._runtime
+        if global_translation is not None and (global_translation.ndim < 1 or global_translation.shape[-1] != 3):
+            raise ValueError("global_translation must have shape [..., 3]")
+
+        axis_angles, pose_rotmats = _assemble_pose_axis_angles(runtime, blocks)
+        pose_batch = tuple(axis_angles.shape[:-2])
+
+        root_rotmat = (
+            None if root_rotation is None else SO3.convert(root_rotation, src=self.rotation_type, dst="rotmat", xp=xp)
+        )
+        global_rotmat = (
+            None
+            if global_rotation is None
+            else SO3.convert(global_rotation, src=self.rotation_type, dst="rotmat", xp=xp)
+        )
+
+        batch_shapes = [pose_batch, tuple(identity["local_joint_offsets"].shape[:-2])]
+        if root_rotmat is not None:
+            batch_shapes.append(tuple(root_rotmat.shape[:-2]))
+        if global_rotmat is not None:
+            batch_shapes.append(tuple(global_rotmat.shape[:-2]))
+        if global_translation is not None:
+            batch_shapes.append(tuple(global_translation.shape[:-1]))
+        batch_shape = xp.broadcast_shapes(*batch_shapes)
+
+        # Fold global_rotation and global_translation directly into the root joint transform.
+        if global_rotmat is not None and root_rotmat is not None:
+            world_root_rotmat = global_rotmat @ root_rotmat
+        elif global_rotmat is not None:
+            world_root_rotmat = global_rotmat
+        elif root_rotmat is not None:
+            world_root_rotmat = root_rotmat
+        else:
+            world_root_rotmat = SO3.identity_as(pose_rotmats, batch_dims=batch_shape, rep="rotmat", xp=xp)
+        world_root_rotmat = xp.broadcast_to(world_root_rotmat, (*batch_shape, 3, 3))[..., None, :, :]
+        pose_rotmats = xp.broadcast_to(pose_rotmats, (*batch_shape, *pose_rotmats.shape[-3:]))
+        local_rotations = xp.concat([world_root_rotmat, pose_rotmats], axis=-3)
+
+        offsets = xp.broadcast_to(
+            identity["local_joint_offsets"],
+            (*batch_shape, *identity["local_joint_offsets"].shape[-2:]),
+        )
+        root_origin = offsets[..., 0, :]
+        if global_rotmat is not None:
+            root_origin = xp.squeeze(global_rotmat @ root_origin[..., None], axis=-1)
+        if global_translation is not None:
+            root_origin = root_origin + global_translation
+        if global_rotmat is not None or global_translation is not None:
+            offsets = xp.concat([root_origin[..., None, :], offsets[..., 1:, :]], axis=-2)
+
+        tree = self._assets.kinematic_tree
+        world_transforms = runtime._compose_kinematic_tree(
+            kinematics.affine_transforms(local_rotations, offsets, xp=xp),
+            tree,
+        )
+        parent_indices = runtime.asarray(tree.parents[1:], like=world_transforms, dtype=xp.int32)
+        parent_rotations = world_transforms[..., parent_indices, :3, :3]
+        joint_origins = world_transforms[..., 1:, :3, 3]
+        axis_angles = xp.broadcast_to(axis_angles, (*batch_shape, *axis_angles.shape[-2:]))
+        ancestry = kinematics.ancestry_array(
+            runtime,
+            tree,
+            like=axis_angles,
+            link_indices=joint_indices,
+            pose_indices=range(1, len(tree.parents)),
+        )
+        return kinematics.rotational_spatial_twists(
+            parent_rotations,
+            joint_origins,
+            axis_angles,
+            ancestry,
+            xp=xp,
+        )
+
+
+def _assemble_pose_axis_angles(
+    runtime: runtime_ops.ArrayRuntime,
+    blocks: Sequence[PoseBlock],
+) -> tuple[Float[Array, "*batch J_pose 3"], Float[Array, "*batch J_pose 3 3"]]:
+    """Convert ordered pose blocks to effective axis-angles and rotation matrices."""
+    xp = runtime.xp
+    first = blocks[0]
+    first_pose_ndim = rotation_ndim(first.rotation_type) + 1
+    batch_shape = tuple(first.pose.shape[:-first_pose_ndim])
+
+    axis_angles = []
+    matrices = []
+    for block in blocks:
+        pose_ndim = rotation_ndim(block.rotation_type) + 1
+        if tuple(block.pose.shape[:-pose_ndim]) != batch_shape:
+            raise ValueError("pose blocks must have the same batch shape")
+
+        pose = block.pose
+        if block.rotation_type != "axis_angle":
+            pose = SO3.convert(pose, src=block.rotation_type, dst="axis_angle", xp=xp)
+        if block.axis_angle_mean is not None:
+            pose = pose + block.axis_angle_mean.reshape(-1, 3)
+        axis_angles.append(pose)
+        matrices.append(SO3.convert(pose, src="axis_angle", dst="rotmat", xp=xp))
+
+    return xp.concat(axis_angles, axis=-2), xp.concat(matrices, axis=-3)
+
 
 def assemble_pose_matrices(
     runtime: runtime_ops.ArrayRuntime,
