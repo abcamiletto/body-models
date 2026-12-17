@@ -8,7 +8,7 @@ from typing import Any, TypedDict
 from jaxtyping import Float
 from nanomanifold import SE3, SO3
 
-from body_models._common import deformation, kinematics, ops
+from body_models._common import deformation, kinematics, ops, skinning
 from body_models._rotations import RotationType, rotation_ndim
 from body_models._runtime import ArrayRuntime
 
@@ -82,6 +82,49 @@ def prepare_skeleton(
         pose=pose,
         rotation_type=rotation_type,
         runtime=runtime,
+        joint_indices=joint_indices,
+    )
+
+
+def prepare_twists(
+    runtime: ArrayRuntime,
+    bind_quats: Float[Array, "J 4"],
+    tree: kinematics.KinematicTree,
+    pose: Float[Array, "*batch J N"] | Float[Array, "*batch J 3 3"],
+    rotation_type: RotationType,
+    *,
+    local_bind_translations: Float[Array, "*batch J 3"],
+    global_rotation: Float[Array, "*batch N"] | Float[Array, "*batch 3 3"] | None = None,
+    global_translation: Float[Array, "*batch 3"] | None = None,
+    joint_indices: Sequence[int] | None = None,
+) -> Float[Array, "*batch J_pose 3 L 6"]:
+    """Compute world-frame spatial twists for GarmentMeasurements."""
+    xp = runtime.xp
+    skeleton = prepare_skeleton(
+        runtime,
+        bind_quats,
+        tree,
+        pose,
+        rotation_type,
+        local_bind_translations=local_bind_translations,
+    )
+    skeleton = skinning.transform_skeleton(
+        skeleton,
+        global_rotation,
+        global_translation,
+        rotation_type,
+        xp=xp,
+    )
+    parent_indices = runtime.asarray(tree.parents[1:], like=skeleton, dtype=xp.int32)
+    bind_rotmats = SO3.convert(bind_quats[1:], src="quat", dst="rotmat", xp=xp)
+    parent_rotations = skeleton[..., parent_indices, :3, :3] @ bind_rotmats
+    return kinematics.rotational_twists_from_skeleton(
+        runtime,
+        tree,
+        skeleton,
+        parent_rotations,
+        pose,
+        rotation_type,
         joint_indices=joint_indices,
     )
 

@@ -126,6 +126,24 @@ class SMPL(LinearBlendshapeModel):
         skeleton = self._posed_joints(pose_matrices, identity, selection)
         return self._transform_skeleton(skeleton, global_rotation, global_translation)
 
+    def forward_twists(
+        self,
+        body_pose: Float[Array, "*batch 23 N"] | Float[Array, "*batch 23 3 3"],
+        *,
+        pelvis_rotation: Float[Array, "*batch N"] | Float[Array, "*batch 3 3"] | None = None,
+        shape: Float[Array, "*batch S"] | None = None,
+        identity: LinearSkeletonIdentity | None = None,
+        global_rotation: Float[Array, "*batch N"] | Float[Array, "*batch 3 3"] | None = None,
+        global_translation: Float[Array, "*batch 3"] | None = None,
+        joint_indices: Sequence[int] | None = None,
+    ) -> Float[Array, "*batch 23 3 J 6"]:
+        """Compute link spatial twists per unit rate of each posed joint's axis-angle components."""
+        identity = self._identity_from(identity, self._prepare_skeleton_identity, shape=shape)
+        blocks = [PoseBlock(body_pose, self.rotation_type)]
+        return self._forward_twists(
+            blocks, pelvis_rotation, identity, global_rotation, global_translation, joint_indices
+        )
+
     def forward_points(
         self,
         body_pose: Float[Array, "*batch 23 N"] | Float[Array, "*batch 23 3 3"],

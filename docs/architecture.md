@@ -105,7 +105,7 @@ and reconstruction preserves model and runtime configuration.
 | --- | --- |
 | `_common.skinning` | Dense and compact skinning, bind-relative transforms, global transforms. |
 | `_common.deformation` | Linear blend shapes and dense or sparse corrective bases. |
-| `_common.kinematics` | Affine transforms, rigid inversion, parent-relative offsets, forward kinematics. |
+| `_common.kinematics` | Affine transforms, rigid inversion, parent-relative offsets, forward kinematics, spatial twists. |
 
 Shared operations know nothing about model names, pose layouts, or asset
 formats. SOMA and MHR, for example, compute corrective coefficients locally and

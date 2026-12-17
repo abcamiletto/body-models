@@ -257,6 +257,42 @@ class SOMA(SkinnedModel):
             xp=xp,
         )
 
+    def forward_twists(
+        self,
+        body_pose: Float[Array, "*batch 23 N"] | Float[Array, "*batch 23 3 3"],
+        head_pose: Float[Array, "*batch 5 N"] | Float[Array, "*batch 5 3 3"],
+        hand_pose: Float[Array, "*batch 48 N"] | Float[Array, "*batch 48 3 3"],
+        *,
+        shape: Float[Array, "*batch I"] | None = None,
+        scale_params: Float[Array, "*batch K"] | None = None,
+        identity: SomaIdentity | None = None,
+        global_rotation: Float[Array, "*batch N"] | Float[Array, "*batch 3 3"] | None = None,
+        global_translation: Float[Array, "*batch 3"] | None = None,
+        joint_indices: Sequence[int] | None = None,
+    ) -> Float[Array, "*batch 76 3 J 6"]:
+        """Compute link spatial twists per unit rate of each posed joint's axis-angle components."""
+        xp = self._runtime.xp
+        raw = self._raw_identity(shape, scale_params)
+        skeleton_identity = self._identity_from(identity, self._prepare_skeleton_identity, **raw)
+        batch_shape = body_pose.shape[: -(self._num_rot_dims + 1)]
+        root_rotation = SO3.identity_as(
+            body_pose,
+            batch_dims=batch_shape,
+            rep=self.rotation_type,
+            xp=xp,
+        )
+        pose = pose_utils.pack_pose(xp, root_rotation, body_pose, head_pose, hand_pose)
+        return core.prepare_twists(
+            self._runtime,
+            self._assets,
+            pose,
+            self.rotation_type,
+            local_joint_translations=skeleton_identity["local_joint_translations"],
+            global_rotation=global_rotation,
+            global_translation=global_translation,
+            joint_indices=joint_indices,
+        )
+
     def forward_points(
         self,
         body_pose: Float[Array, "*batch 23 N"] | Float[Array, "*batch 23 3 3"],

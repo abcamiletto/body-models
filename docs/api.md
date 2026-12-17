@@ -46,7 +46,34 @@ with torch.inference_mode():
 
 A prepared regressor stays on the device it was prepared on, so prepare it after
 moving the model. Mapped points are positions; `forward_skeleton()` returns
-joint transforms.
+joint transforms, and `forward_twists()` returns world-frame link spatial twists
+`(v, omega)` per unit pose parameter rate (such that a point `x` on link `l`
+moves at `v + cross(omega, x)`).
+
+## Spatial twists
+
+Rigid articulated models implement `forward_twists()` alongside `forward_skeleton()`:
+
+```python
+import numpy as np
+
+from body_models.mano.numpy import MANO
+
+model = MANO(side="right")
+params = model.get_rest_pose()
+twists = model.forward_twists(**params)
+# twists.shape == (15, 3, 16, 6)  # (J_pose, 3, J_links, (v_x, v_y, v_z, w_x, w_y, w_z))
+
+# Project onto a custom anatomical DOF subspace axes of shape (n, 15, 3):
+# anatomical_twists = np.einsum("njc,...jclk->...nlk", axes, twists)
+```
+
+For rotational models, the `J_pose` axis has length `num_joints - 1` in canonical
+skeleton order (`1 .. num_joints - 1`, so pose parameter `name` entry `i` sits at
+`pose_joint_indices[name][i] - 1`); root rotations and global transforms shape the
+world-frame twists without occupying a pose slot. `SKEL` returns shape
+`[*batch, 46, J_links, 6]` in canonical packed DOF order. Pass `joint_indices` to
+restrict `J_links` when only a subset of links is needed.
 
 ::: body_models.PointRegressor
     options:

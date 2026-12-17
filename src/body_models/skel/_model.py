@@ -176,6 +176,42 @@ class SKEL(SkinnedModel):
             xp=xp,
         )
 
+    def forward_twists(
+        self,
+        body_pose: Float[Array, "*batch 43"],
+        head_pose: Float[Array, "*batch 3"],
+        *,
+        shape: Float[Array, "*batch 10"] | None = None,
+        identity: SkelIdentity | None = None,
+        global_rotation: Float[Array, "*batch 3"] | None = None,
+        global_translation: Float[Array, "*batch 3"] | None = None,
+        joint_indices: Sequence[int] | None = None,
+    ) -> Float[Array, "*batch 46 J 6"]:
+        """Compute link spatial twists per unit rate of each canonical SKEL pose DOF."""
+        xp = self._runtime.xp
+        skeleton_identity = self._identity_from(identity, self._prepare_skeleton_identity, shape=shape)
+        packed_pose = pose_utils.pack_pose(xp, body_pose, head_pose)
+        return core.prepare_twists(
+            runtime=self._runtime,
+            all_axes=self._assets.all_axes,
+            rotation_indices=self._assets.rotation_indices,
+            apose_R=self._assets.apose_R,
+            apose_t=self._assets.apose_t,
+            per_joint_rot=self._assets.per_joint_rot,
+            child=self._assets.child,
+            fixed_orientation_joints=self._assets.fixed_orientation_joints,
+            scapula_r_axes=self._assets.scapula_r_axes,
+            scapula_l_axes=self._assets.scapula_l_axes,
+            spine_axes=self._assets.spine_axes,
+            tree=self._assets.kinematic_tree,
+            pose=packed_pose,
+            local_joint_offsets=skeleton_identity["local_joint_offsets"],
+            rest_joints=skeleton_identity["rest_joints"],
+            global_rotation=global_rotation,
+            global_translation=global_translation,
+            joint_indices=joint_indices,
+        )
+
     def forward_points(
         self,
         body_pose: Float[Array, "*batch 43"],

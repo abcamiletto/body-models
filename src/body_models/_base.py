@@ -197,6 +197,34 @@ class SkinnedModel(ABC):
             World-space transforms with shape ``[*batch, J, 4, 4]`` in meters.
         """
 
+    def forward_twists(self, *args, **kwargs) -> Float[Array, "..."]:
+        """
+        Compute link spatial twists per unit rate of each pose parameter.
+
+        Signatures match :meth:`forward_skeleton`. Outputs are world-frame
+        spatial twists ``(v_x, v_y, v_z, w_x, w_y, w_z)`` such that a point
+        ``x`` rigidly attached to link ``l`` moves at velocity
+        ``v + cross(w, x)`` per unit parameter rate (meters per radian for
+        ``v``, radians per radian for ``w``).
+
+        Rotational models return shape ``[*batch, J - 1, 3, J_links, 6]`` for
+        non-root skeleton joints ``1 .. J - 1`` in canonical skeleton order
+        (pose parameter ``name`` element ``i`` maps to index
+        ``pose_joint_indices[name][i] - 1``). Root rotations (such as
+        ``wrist_rotation``, ``pelvis_rotation``, or ``head_rotation``) and
+        global transforms affect the posed world-frame twists but are excluded
+        from the pose axis. When ``rotation_type`` is not ``"axis_angle"``,
+        derivatives are taken with respect to the 3 axis-angle components
+        ``log(R)`` of each posed joint's local rotation (plus any pose mean).
+
+        Scalar-DOF rigid models (such as ``SKEL``) return shape
+        ``[*batch, D_pose, J_links, 6]`` in canonical packed DOF order.
+
+        Pass ``joint_indices`` to restrict ``J_links`` when only a subset of
+        links is needed, as full-skeleton outputs are dense in ``J_pose x J_links``.
+        """
+        raise NotImplementedError(f"{type(self).__name__} does not support rigid spatial twists")
+
     def get_rest_pose(
         self,
         *,
